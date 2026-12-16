@@ -1,0 +1,151 @@
+name: Build Tool Demo App (Windows EXE & Android APK)
+
+on:
+  push:
+    branches: [ "main", "master" ]
+  workflow_dispatch:
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout mã nguồn
+        uses: actions/checkout@v4
+
+      - name: Cài đặt Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Cài đặt PyInstaller
+        run: pip install pyinstaller
+
+      - name: Đóng gói thành file .exe
+        run: pyinstaller --onefile --name ToolDemoApp tool_demo.py
+
+      - name: Tải lên file .exe (Artifacts)
+        uses: actions/upload-artifact@v4
+        with:
+          name: Windows-ToolDemoApp-EXE
+          path: dist/ToolDemoApp.exe
+
+  build-android:
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Checkout mã nguồn
+        uses: actions/checkout@v4
+
+      - name: Cài đặt Python và Buildozer
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y git zip unzip openjdk-17-jdk python3-pip python3-setuptools autoconf libtool pkg-config zlib1g-dev libncurses5-dev libncursesw5-dev libtinfo5 cmake libffi-dev libssl-dev
+          python3 -m pip install --upgrade --break-system-packages pip setuptools wheel cython==0.29.36 buildozer
+
+      - name: Khởi tạo cấu hình Buildozer cho file tool_demo.py
+        run: |
+          mkdir -p android_build
+          cp tool_demo.py android_build/main.py
+          cd android_build
+          buildozer init
+          sed -i 's/title = My Application/title = Tool Demo App/' buildozer.spec
+          sed -i 's/package.name = myapp/package.name = tooldemoapp/' buildozer.spec
+          sed -i 's/package.domain = org.test/package.domain = org.demo/' buildozer.spec
+          sed -i 's/# (list) permissions/android.permissions = INTERNET,ACCESS_NETWORK_STATE/' buildozer.spec
+          sed -i 's/requirements = python3,kivy/requirements = python3,kivy,requests,urllib3,certifi,charset-normalizer,idna/' buildozer.spec
+
+      - name: Nhúng giao diện điều khiển trên Android
+        run: |
+          cat << 'EOF' > android_build/main.py
+          import threading
+          from http.server import ThreadingHTTPServer
+          from kivy.app import App
+          from kivy.clock import Clock
+          from kivy.uix.boxlayout import BoxLayout
+          from kivy.uix.label import Label
+          from kivy.uix.button import Button
+          import importlib.util
+
+          spec = importlib.util.spec_from_file_location("tool_demo_core", "tool_demo.py")
+          core = importlib.util.module_from_spec(spec)
+          spec.loader.exec_module(core)
+
+          class AndroidDemoApp(App):
+              def build(self):
+                  self.port = 8080
+                  self.server = ThreadingHTTPServer(("127.0.0.1", self.port), core.DemoRequestHandler)
+                  threading.Thread(target=self.server.serve_forever, daemon=True).start()
+
+                  layout = BoxLayout(orientation="vertical", padding=24, spacing=16)
+                  layout.add_widget(Label(
+                      text="TOOL DEMO APP (ANDROID)\nServer local đang chạy tại cổng 8080",
+                      halign="center",
+                      font_size="18sp"
+                  ))
+                  self.status_lbl = Label(
+                      text="Trạng thái bot: ĐANG DỪNG | Job: 0",
+                      halign="center",
+                      font_size="15sp"
+                  )
+                  layout.add_widget(self.status_lbl)
+
+                  btn_start = Button(text="Bật / Tắt Bot", size_hint_y=None, height="56dp")
+                  btn_start.bind(on_press=self.toggle_bot)
+                  layout.add_widget(btn_start)
+
+                  btn_open = Button(text="Mở giao diện Web (http://127.0.0.1:8080)", size_hint_y=None, height="56dp")
+                  btn_open.bind(on_press=self.open_browser)
+                  layout.add_widget(btn_open)
+
+                  Clock.schedule_interval(self.refresh_ui, 0.5)
+                  return layout
+
+              def toggle_bot(self, instance):
+                  with core.STATE_LOCK:
+                      running = core.STATE["running"]
+                      if not running:
+                          core.STATE["running"] = True
+                          core.add_log(">>> Khởi động luồng tự động hóa (Android App)...")
+                          threading.Thread(target=core.bot_worker, daemon=True).start()
+                      else:
+                          core.STATE["running"] = False
+                          core.add_log("<<< Đã dừng công cụ.")
+
+              def open_browser(self, instance):
+                  try:
+                      from android.runnable import run_on_ui_thread
+                      from jnius import autoclass
+                      Intent = autoclass("android.content.Intent")
+                      Uri = autoclass("android.net.Uri")
+                      PythonActivity = autoclass("org.kivy.android.PythonActivity")
+
+                      @run_on_ui_thread
+                      def _launch():
+                          intent = Intent(Intent.ACTION_VIEW, Uri.parse("http://127.0.0.1:8080"))
+                          PythonActivity.mActivity.startActivity(intent)
+
+                      _launch()
+                  except Exception:
+                      pass
+
+              def refresh_ui(self, dt):
+                  with core.STATE_LOCK:
+                      st = "ĐANG CHẠY" if core.STATE["running"] else "ĐANG DỪNG"
+                      cnt = core.STATE["completed"]
+                      rew = core.STATE["reward"]
+                  self.status_lbl.text = f"Trạng thái bot: {st} | Job: {cnt} | Tích lũy: {rew}đ"
+
+          if __name__ == "__main__":
+              AndroidDemoApp().run()
+          EOF
+          cp tool_demo.py android_build/tool_demo.py
+
+      - name: Build file .apk bằng Buildozer
+        run: |
+          cd android_build
+          buildozer android debug
+
+      - name: Tải lên file .apk (Artifacts)
+        uses: actions/upload-artifact@v4
+        with:
+          name: Android-ToolDemoApp-APK
+          path: android_build/bin/*.apk
